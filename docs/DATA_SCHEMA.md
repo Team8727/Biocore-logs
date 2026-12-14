@@ -26,6 +26,13 @@ DogLog writes into the WPILib `DataLogManager` WPILog and prefixes every key wit
 | `Power/Meta/MatchNumber` | int64 | optional | FMS match number |
 | `Power/Meta/ReplayNumber` | int64 | optional | FMS replay number |
 | `Power/Meta/MatchType` | string | optional | `Practice`, `Qualification`, `Playoff`, etc. |
+| `Health/Device/<name>/Present` | boolean | optional (schema v2) | Device seen on CAN this loop (Phoenix `isConnected()`) |
+| `Health/Device/<name>/StickyFaultBits` | int64 | optional (schema v2) | Raw Phoenix sticky fault bitfield |
+| `Health/CAN/<bus>/BusUtilizationPercent` | double | optional (schema v2) | CAN bus utilization, percent |
+| `Health/CAN/<bus>/TxFullCount` | int64 | optional (schema v2) | Cumulative transmit-buffer-full count |
+| `Health/CAN/<bus>/BusOffCount` | int64 | optional (schema v2) | Cumulative bus-off count |
+| `Health/CAN/<bus>/ReceiveErrorCount` | int64 | optional (schema v2) | Cumulative receive error count |
+| `Health/CAN/<bus>/TransmitErrorCount` | int64 | optional (schema v2) | Cumulative transmit error count |
 
 Fallbacks supported by the parser:
 
@@ -106,6 +113,32 @@ Path: `data/sessions/<session_id>.summary.json`
       "depth_v": 0.5
     }
   ],
+  "faults": {
+    "health_data_available": true,
+    "disconnect_count": 1,
+    "total_absent_seconds": 0.5,
+    "devices": [
+      {
+        "name": "FLDrive",
+        "present_samples": 400,
+        "disconnect_count": 1,
+        "absent_seconds": 0.5,
+        "worst_disconnect_s": 0.5,
+        "disconnects": [{ "start_s": 2.0, "end_s": 2.5, "duration_s": 0.5 }],
+        "sticky_fault_bits_max": 257,
+        "sticky_fault_bits_last": 257
+      }
+    ],
+    "can_buses": [
+      {
+        "name": "ChassisBotCANivore",
+        "peak_utilization_percent": 62.5,
+        "tx_full_delta": 3,
+        "receive_error_delta": 41
+      }
+    ],
+    "worst_bus_utilization_percent": 62.5
+  },
   "data_quality": {
     "complete": true,
     "missing_keys": [],
@@ -130,6 +163,16 @@ Path: `data/sessions/<session_id>.summary.json`
   "raw_url": "https://raw.githubusercontent.com/ORG/Biocore-logs/logs/logs/2026-11-17/b778b2ed/synthetic.wpilog.xz"
 }
 ```
+
+## Faults JSON (`faults`, parser v2+)
+
+Optional schema-v2 analysis from `Health/...` keys. Always present in v2+
+summaries; `health_data_available` is false and the lists are empty for
+pre-v2 logs, so consumers must check it before claiming anything about
+devices or CAN. Timestamps in `disconnects` are session-relative seconds
+(same convention as `sags`). Counter fields appear only when the robot
+logged that counter; `worst_bus_utilization_percent` is null when no bus
+utilization series exists.
 
 ## Series JSON
 
@@ -235,6 +278,8 @@ A single `.wpilog` may contain more than one match because the robot program can
 | Time enabled | Sum of enabled boolean intervals from the raw log |
 | Lowest voltage | Minimum 100 ms rolling mean over enabled samples; instantaneous min is separate |
 | Sag | Start below `sag_threshold_v`; end above `sag_recover_v`; require `sag_min_ms` |
+| Disconnect window | Maximal `Present=false` run while enabled; require `disconnect_min_ms` |
+| CAN counter delta | Last minus first sample in session; a backwards counter (device reboot) contributes its last value |
 | Peak current/power | Maximum 100 ms rolling mean over enabled samples; instantaneous peak is separate |
 | Gaps | Intervals longer than `gap_ms` are excluded from energy and reported in data quality |
 | Motor-only total | Used when PDH is absent/zero; the site shows a motor-only banner |
@@ -253,8 +298,9 @@ Thresholds are in `config/power-metrics.json`:
   "grid_hz": 50,
   "series_hz": 10,
   "session_merge_gap_s": 30,
+  "disconnect_min_ms": 100,
   "clamp_negative_current": true,
-  "parser_version": 1,
+  "parser_version": 2,
   "required_keys": ["Power/Battery/Voltage", "Power/State/Enabled"]
 }
 ```

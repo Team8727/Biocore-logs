@@ -17,18 +17,28 @@ import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.TreeSet;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
 /** Parses a WPILib WPILog into power summaries and chart series. */
 public final class PowerLogParser {
     public static final int SCHEMA_VERSION = 1;
-    public static final int PARSER_VERSION = 1;
+    public static final int PARSER_VERSION = 2;
 
     private static final Pattern SUBSYSTEM_PATTERN =
             Pattern.compile("^Power/Subsystem/([^/]+)/Current$");
     private static final Pattern MOTOR_PATTERN =
             Pattern.compile("^Power/Subsystem/([^/]+)/Motor/([^/]+)/Current$");
+    private static final Pattern DEVICE_PRESENT_PATTERN =
+            Pattern.compile("^Health/Device/([^/]+)/Present$");
+    private static final Pattern DEVICE_STICKY_PATTERN =
+            Pattern.compile("^Health/Device/([^/]+)/StickyFaultBits$");
+    private static final Pattern CAN_UTIL_PATTERN =
+            Pattern.compile("^Health/CAN/([^/]+)/BusUtilizationPercent$");
+    private static final Pattern CAN_COUNTER_PATTERN =
+            Pattern.compile(
+                    "^Health/CAN/([^/]+)/(TxFullCount|BusOffCount|ReceiveErrorCount|TransmitErrorCount)$");
 
     private final MetricsConfig config;
 
@@ -217,6 +227,8 @@ public final class PowerLogParser {
         double averageCurrent = mean(totalCurrent, enabled);
         double averagePower = mean(totalPower, enabled);
 
+        Map<String, Object> faults = buildFaults(data, enabledSamples, start, end);
+
         List<Map<String, Object>> sags = detectSags(times, voltage, enabled, start);
         double sagTotalSeconds = 0.0;
         double sagWorstDepth = 0.0;
@@ -326,6 +338,7 @@ public final class PowerLogParser {
         summary.put("subsystems", subsystems);
         summary.put("motors", motors);
         summary.put("sags", sags);
+        summary.put("faults", faults);
         summary.put("data_quality", dataQuality);
         summary.put("summary_path", summaryPath);
         summary.put("series_path", seriesPath);
@@ -350,6 +363,7 @@ public final class PowerLogParser {
                         "total_energy_wh", totalEnergyWh,
                         "lowest_voltage_v", lowestVoltage,
                         "sag_count", sags.size(),
+                        "disconnect_count", faults.get("disconnect_count"),
                         "peak_current_a", peakCurrent,
                         "peak_power_w", peakPower));
         indexEntry.put("summary_path", summaryPath);
@@ -839,6 +853,204 @@ public final class PowerLogParser {
         sag.put("min_v", minV);
         sag.put("depth_v", config.sagThresholdV - minV);
         sags.add(sag);
+    }
+
+    /**
+     * Computes the optional schema-v2 fault section from {@code Health/...} keys.
+     *
+     * <p>Disconnect windows are maximal runs of Present=false samples while
+     * enabled, at least {@code config.disconnectMinSeconds} long. CAN counters
+     * are cumulative device counters, so a session delta is last minus first
+     * sample in the window; a counter that goes backwards (device reboot)
+     * contributes its last value instead of a negative delta.
+     */
+    private Map<String, Object> buildFaults(
+            LogData data, List<BoolSample> enabledSamples, double start, double end) {
+        Map<String, List<BoolSample>> presentByDevice = new LinkedHashMap<>();
+        Map<String, List<LongSample>> stickyByDevice = new LinkedHashMap<>();
+        for (String key : data.booleans.keySet()) {
+            Matcher matcher = DEVICE_PRESENT_PATTERN.matcher(key);
+            if (matcher.matches()) {
+                presentByDevice.put(matcher.group(1), data.booleans.get(key));
+            }
+        }
+        for (String key : data.integers.keySet()) {
+            Matcher matcher = DEVICE_STICKY_PATTERN.matcher(key);
+            if (matcher.matches()) {
+                stickyByDevice.put(matcher.group(1), data.integers.get(key));
+            }
+        }
+
+        Set<String> deviceNames = new TreeSet<>(presentByDevice.keySet());
+        deviceNames.addAll(stickyByDevice.keySet());
+
+        List<Map<String, Object>> devices = new ArrayList<>();
+        int totalDisconnects = 0;
+        double totalAbsentSeconds = 0.0;
+        for (String name : deviceNames) {
+            List<BoolSample> presentSamples = presentByDevice.getOrDefault(name, List.of());
+            List<Map<String, Object>> windows =
+                    disconnectWindows(presentSamples, enabledSamples, start, end);
+            double absentSeconds = 0.0;
+            double worstDisconnect = 0.0;
+            int presentCount = 0;
+            for (BoolSample sample : presentSamples) {
+                if (sample.time >= start && sample.time <= end) {
+                    presentCount++;
+                }
+            }
+            for (Map<String, Object> window : windows) {
+                double duration = ((Number) window.get("duration_s")).doubleValue();
+                absentSeconds += duration;
+                worstDisconnect = Math.max(worstDisconnect, duration);
+            }
+
+            Map<String, Object> item = new LinkedHashMap<>();
+            item.put("name", name);
+            item.put("present_samples", presentCount);
+            item.put("disconnect_count", windows.size());
+            item.put("absent_seconds", absentSeconds);
+            item.put("worst_disconnect_s", worstDisconnect);
+            item.put("disconnects", windows);
+
+            List<LongSample> stickySamples = stickyByDevice.get(name);
+            if (stickySamples != null) {
+                Long bitsMax = null;
+                Long bitsLast = null;
+                for (LongSample sample : stickySamples) {
+                    if (sample.time < start || sample.time > end) {
+                        continue;
+                    }
+                    bitsMax = bitsMax == null ? sample.value : Math.max(bitsMax, sample.value);
+                    bitsLast = sample.value;
+                }
+                if (bitsMax != null) {
+                    item.put("sticky_fault_bits_max", bitsMax);
+                    item.put("sticky_fault_bits_last", bitsLast);
+                }
+            }
+
+            devices.add(item);
+            totalDisconnects += windows.size();
+            totalAbsentSeconds += absentSeconds;
+        }
+        devices.sort(
+                Comparator.comparingDouble(
+                        item -> -((Number) item.get("absent_seconds")).doubleValue()));
+
+        Map<String, List<Sample>> utilByBus = new LinkedHashMap<>();
+        Map<String, Map<String, List<LongSample>>> countersByBus = new LinkedHashMap<>();
+        for (String key : data.doubles.keySet()) {
+            Matcher matcher = CAN_UTIL_PATTERN.matcher(key);
+            if (matcher.matches()) {
+                utilByBus.put(matcher.group(1), data.doubles.get(key));
+            }
+        }
+        for (String key : data.integers.keySet()) {
+            Matcher matcher = CAN_COUNTER_PATTERN.matcher(key);
+            if (matcher.matches()) {
+                countersByBus
+                        .computeIfAbsent(matcher.group(1), bus -> new LinkedHashMap<>())
+                        .put(matcher.group(2), data.integers.get(key));
+            }
+        }
+        Set<String> busNames = new TreeSet<>(utilByBus.keySet());
+        busNames.addAll(countersByBus.keySet());
+
+        Map<String, String> counterOutputKeys =
+                Map.of(
+                        "TxFullCount", "tx_full_delta",
+                        "BusOffCount", "bus_off_delta",
+                        "ReceiveErrorCount", "receive_error_delta",
+                        "TransmitErrorCount", "transmit_error_delta");
+        List<Map<String, Object>> buses = new ArrayList<>();
+        Double worstUtilization = null;
+        for (String name : busNames) {
+            Map<String, Object> item = new LinkedHashMap<>();
+            item.put("name", name);
+
+            Double peak = null;
+            for (Sample sample : utilByBus.getOrDefault(name, List.of())) {
+                if (sample.time >= start && sample.time <= end) {
+                    peak = peak == null ? sample.value : Math.max(peak, sample.value);
+                }
+            }
+            if (peak != null) {
+                item.put("peak_utilization_percent", peak);
+                worstUtilization =
+                        worstUtilization == null ? peak : Math.max(worstUtilization, peak);
+            }
+
+            Map<String, List<LongSample>> counters = countersByBus.getOrDefault(name, Map.of());
+            for (Map.Entry<String, String> counter : counterOutputKeys.entrySet()) {
+                List<LongSample> samples = counters.get(counter.getKey());
+                if (samples == null) {
+                    continue;
+                }
+                Long first = null;
+                Long last = null;
+                for (LongSample sample : samples) {
+                    if (sample.time < start || sample.time > end) {
+                        continue;
+                    }
+                    if (first == null) {
+                        first = sample.value;
+                    }
+                    last = sample.value;
+                }
+                if (first != null && last != null) {
+                    item.put(counter.getValue(), last >= first ? last - first : last);
+                }
+            }
+            buses.add(item);
+        }
+
+        Map<String, Object> faults = new LinkedHashMap<>();
+        faults.put("health_data_available", !presentByDevice.isEmpty() || !utilByBus.isEmpty());
+        faults.put("disconnect_count", totalDisconnects);
+        faults.put("total_absent_seconds", totalAbsentSeconds);
+        faults.put("devices", devices);
+        faults.put("can_buses", buses);
+        faults.put("worst_bus_utilization_percent", worstUtilization);
+        return faults;
+    }
+
+    private List<Map<String, Object>> disconnectWindows(
+            List<BoolSample> samples, List<BoolSample> enabledSamples, double start, double end) {
+        List<Map<String, Object>> windows = new ArrayList<>();
+        boolean inWindow = false;
+        double windowStart = 0.0;
+        for (BoolSample sample : samples) {
+            if (sample.time < start || sample.time > end) {
+                continue;
+            }
+            if (!sample.value && holdBoolean(enabledSamples, sample.time)) {
+                if (!inWindow) {
+                    inWindow = true;
+                    windowStart = sample.time;
+                }
+            } else if (inWindow) {
+                addDisconnectWindow(windows, windowStart, sample.time, start);
+                inWindow = false;
+            }
+        }
+        if (inWindow) {
+            addDisconnectWindow(windows, windowStart, end, start);
+        }
+        return windows;
+    }
+
+    private void addDisconnectWindow(
+            List<Map<String, Object>> windows, double windowStart, double windowEnd, double logStart) {
+        double duration = windowEnd - windowStart;
+        if (duration < config.disconnectMinSeconds) {
+            return;
+        }
+        Map<String, Object> window = new LinkedHashMap<>();
+        window.put("start_s", windowStart - logStart);
+        window.put("end_s", windowEnd - logStart);
+        window.put("duration_s", duration);
+        windows.add(window);
     }
 
     private double[] sumMotorSeries(Map<String, List<Sample>> series, double[] times) {

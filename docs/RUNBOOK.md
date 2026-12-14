@@ -26,6 +26,19 @@
 
 The uploader never deletes the roboRIO logs. It is safe to run twice; SHA-256 dedupe skips files already uploaded.
 
+## Match reports in Discord (competition)
+
+The Glitch Tools Discord bot watches this repo's published session data.
+When a new session appears after ingestion, it posts two embeds: a
+plain-language summary for the public channel (result, battery health, top
+issue) and a technical one for the drive team (sags, disconnect windows,
+sticky faults, CAN counters, with links to the Pages report). The bot only
+explains numbers present in the summary JSON; sessions without health keys
+report `health_data_available: false` and the bot says so instead of
+guessing. No extra DS-laptop step is needed beyond the uploader above —
+if the pit has no internet, the upload queue retries later and the report
+posts when the push lands.
+
 ## What success looks like
 
 ```text
