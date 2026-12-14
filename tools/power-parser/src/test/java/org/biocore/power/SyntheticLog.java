@@ -34,6 +34,22 @@ public final class SyntheticLog {
     }
 
     /** Two enabled windows separated by 60 s and a match-number change. */
+    /**
+     * One session with a scripted 0.5 s FLDrive disconnect while enabled
+     * (local 3.0-3.5 s), sticky fault bits 257 from 3.0 s on, CAN utilization
+     * peaking at 62.5% during 2.0-4.0 s, and TxFull/REC counters stepping at
+     * 3.0 s. The legacy {@link #build()} fixture declares the same entries
+     * but writes no health samples.
+     */
+    public static byte[] buildWithFaults() throws IOException {
+        SyntheticLog log = new SyntheticLog();
+        log.writeHeader();
+        Ids ids = log.createEntries();
+        log.writeMetadata(ids, 0.0, 42, 1);
+        log.writeRange(ids, 0.0, 10.0, true);
+        return log.out.toByteArray();
+    }
+
     public static byte[] buildTwoSessions() throws IOException {
         SyntheticLog log = new SyntheticLog();
         log.writeHeader();
@@ -76,6 +92,14 @@ public final class SyntheticLog {
         ids.teamNumber = startEntry("Power/Meta/TeamNumber", "int64", "");
         ids.robotSerial = startEntry("Power/Meta/RobotSerial", "string", "");
         ids.schemaVersion = startEntry("Power/Meta/SchemaVersion", "int64", "");
+        ids.flDrivePresent = startEntry("Health/Device/FLDrive/Present", "boolean", "");
+        ids.flDriveStickyBits =
+                startEntry("Health/Device/FLDrive/StickyFaultBits", "int64", "");
+        ids.frDrivePresent = startEntry("Health/Device/FRDrive/Present", "boolean", "");
+        ids.canUtil = startEntry("Health/CAN/ChassisBotCANivore/BusUtilizationPercent", "double", "");
+        ids.canTxFull = startEntry("Health/CAN/ChassisBotCANivore/TxFullCount", "int64", "");
+        ids.canReceiveErrors =
+                startEntry("Health/CAN/ChassisBotCANivore/ReceiveErrorCount", "int64", "");
         return ids;
     }
 
@@ -91,6 +115,10 @@ public final class SyntheticLog {
     }
 
     private void writeRange(Ids ids, double start, double end) {
+        writeRange(ids, start, end, false);
+    }
+
+    private void writeRange(Ids ids, double start, double end, boolean withFaults) {
         int first = (int) Math.round(start * 50.0);
         int last = (int) Math.round(end * 50.0);
         for (int i = first; i <= last; i++) {
@@ -125,6 +153,14 @@ public final class SyntheticLog {
             appendDouble(ids.intakeConveyor, current * 0.05, timestamp);
             appendDouble(ids.shooter, current * 0.05, timestamp);
             appendDouble(ids.shooterFlywheel, current * 0.05, timestamp);
+            if (withFaults) {
+                appendBoolean(ids.flDrivePresent, !(local >= 3.0 && local < 3.5), timestamp);
+                appendInteger(ids.flDriveStickyBits, local >= 3.0 ? 257 : 0, timestamp);
+                appendBoolean(ids.frDrivePresent, true, timestamp);
+                appendDouble(ids.canUtil, local >= 2.0 && local < 4.0 ? 62.5 : 30.0, timestamp);
+                appendInteger(ids.canTxFull, local >= 3.0 ? 3 : 0, timestamp);
+                appendInteger(ids.canReceiveErrors, local >= 3.0 ? 41 : 0, timestamp);
+            }
         }
     }
 
@@ -238,5 +274,11 @@ public final class SyntheticLog {
         int teamNumber;
         int robotSerial;
         int schemaVersion;
+        int flDrivePresent;
+        int flDriveStickyBits;
+        int frDrivePresent;
+        int canUtil;
+        int canTxFull;
+        int canReceiveErrors;
     }
 }

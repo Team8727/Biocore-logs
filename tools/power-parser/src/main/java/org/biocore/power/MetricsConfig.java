@@ -18,8 +18,9 @@ public final class MetricsConfig {
     public double gridHz = 50.0;
     public double seriesHz = 10.0;
     public double sessionMergeGapSeconds = 30.0;
+    public double disconnectMinSeconds = 0.100;
     public boolean clampNegativeCurrent = true;
-    public int parserVersion = 1;
+    public int parserVersion = 2;
     public List<String> requiredKeys =
             List.of("Power/Battery/Voltage", "Power/State/Enabled");
 
@@ -42,6 +43,8 @@ public final class MetricsConfig {
         config.seriesHz = SimpleJson.getDouble(map, "series_hz", config.seriesHz);
         config.sessionMergeGapSeconds =
                 SimpleJson.getDouble(map, "session_merge_gap_s", config.sessionMergeGapSeconds);
+        config.disconnectMinSeconds =
+                SimpleJson.getDouble(map, "disconnect_min_ms", 100.0) / 1000.0;
         config.clampNegativeCurrent =
                 SimpleJson.getBoolean(map, "clamp_negative_current", config.clampNegativeCurrent);
         config.parserVersion = SimpleJson.getInt(map, "parser_version", config.parserVersion);

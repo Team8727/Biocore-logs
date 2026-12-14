@@ -83,6 +83,78 @@ class PowerLogParserTest {
         assertEquals(2.6667, number(asMap(results.get(1).summary.get("metrics")), "total_energy_wh"), 0.05);
     }
 
+    @SuppressWarnings("unchecked")
+    @Test
+    void parsesHealthFaultsFromSyntheticLog() throws Exception {
+        Path log = tempDir.resolve("faults.wpilog");
+        Files.write(log, SyntheticLog.buildWithFaults());
+
+        PowerLogParser.ParseResult result =
+                new PowerLogParser(new MetricsConfig()).parse(log, null).get(0);
+
+        Map<String, Object> faults = asMap(result.summary.get("faults"));
+        assertEquals(true, faults.get("health_data_available"));
+        assertEquals(1.0, number(faults, "disconnect_count"), 0.01);
+        assertEquals(0.5, number(faults, "total_absent_seconds"), 0.05);
+        assertEquals(62.5, number(faults, "worst_bus_utilization_percent"), 0.01);
+
+        List<Map<String, Object>> devices = (List<Map<String, Object>>) faults.get("devices");
+        assertEquals(2, devices.size(), "FLDrive and FRDrive both have health series");
+        Map<String, Object> flDrive = devices.get(0);
+        assertEquals("FLDrive", flDrive.get("name"), "worst device sorts first");
+        assertEquals(1.0, number(flDrive, "disconnect_count"), 0.01);
+        assertEquals(0.5, number(flDrive, "absent_seconds"), 0.05);
+        assertEquals(257.0, number(flDrive, "sticky_fault_bits_max"), 0.01);
+        List<Map<String, Object>> windows = (List<Map<String, Object>>) flDrive.get("disconnects");
+        assertEquals(1, windows.size());
+        // Session-relative: the synthetic session starts at first enable (local 1.0 s).
+        assertEquals(2.0, number(windows.get(0), "start_s"), 0.05);
+        assertEquals(0.5, number(windows.get(0), "duration_s"), 0.05);
+
+        Map<String, Object> frDrive = devices.get(1);
+        assertEquals("FRDrive", frDrive.get("name"));
+        assertEquals(0.0, number(frDrive, "disconnect_count"), 0.01);
+
+        List<Map<String, Object>> buses = (List<Map<String, Object>>) faults.get("can_buses");
+        assertEquals(1, buses.size());
+        assertEquals("ChassisBotCANivore", buses.get(0).get("name"));
+        assertEquals(62.5, number(buses.get(0), "peak_utilization_percent"), 0.01);
+        assertEquals(3.0, number(buses.get(0), "tx_full_delta"), 0.01);
+        assertEquals(41.0, number(buses.get(0), "receive_error_delta"), 0.01);
+    }
+
+    @SuppressWarnings("unchecked")
+    @Test
+    void legacyLogReportsNoHealthData() throws Exception {
+        Path log = tempDir.resolve("synthetic.wpilog");
+        Files.write(log, SyntheticLog.build());
+
+        PowerLogParser.ParseResult result =
+                new PowerLogParser(new MetricsConfig()).parse(log, null).get(0);
+
+        Map<String, Object> faults = asMap(result.summary.get("faults"));
+        assertEquals(false, faults.get("health_data_available"),
+                "pre-v2 logs have no health keys and must not fail parsing");
+        assertEquals(0.0, number(faults, "disconnect_count"), 0.01);
+        assertTrue(((List<?>) faults.get("devices")).isEmpty());
+        assertTrue(((List<?>) faults.get("can_buses")).isEmpty());
+    }
+
+    @Test
+    void disconnectThresholdFiltersShortWindows() throws Exception {
+        Path log = tempDir.resolve("faults.wpilog");
+        Files.write(log, SyntheticLog.buildWithFaults());
+        MetricsConfig config = new MetricsConfig();
+        config.disconnectMinSeconds = 1.0;
+
+        PowerLogParser.ParseResult result = new PowerLogParser(config).parse(log, null).get(0);
+
+        Map<String, Object> faults = asMap(result.summary.get("faults"));
+        assertEquals(true, faults.get("health_data_available"));
+        assertEquals(0.0, number(faults, "disconnect_count"), 0.01,
+                "a 0.5 s window is below a 1.0 s minimum and must be filtered");
+    }
+
     @Test
     void writesValidJson() throws Exception {        Path log = tempDir.resolve("synthetic.wpilog");
         Files.write(log, SyntheticLog.build());
